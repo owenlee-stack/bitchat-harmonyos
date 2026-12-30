@@ -32,6 +32,7 @@ export class VoiceNotePlayer {
   private openedFile: fileIo.File | null = null;
   private currentPath: string = '';
   private listener: VoiceNotePlaybackListener | null = null;
+  private generation: number = 0;
   private releasing: boolean = false;
 
   setListener(listener: VoiceNotePlaybackListener): void {
@@ -54,14 +55,24 @@ export class VoiceNotePlayer {
    * idle.
    */
   async play(path: string): Promise<void> {
-    await this.release();
+    const generation: number = ++this.generation;
+    await this.releaseActive();
+    if (generation !== this.generation) {
+      return;
+    }
     let opened: fileIo.File | null = null;
     try {
-      opened = fileIo.openSync(path, fileIo.OpenMode.READ_ONLY);
+      opened = await fileIo.open(path, fileIo.OpenMode.READ_ONLY);
     } catch (e) {
       const err = e as BusinessError;
       hilog.error(DOMAIN, TAG, 'open note failed: %{public}s', err.message);
-      this.notifyError(path);
+      if (generation === this.generation) {
+        this.notifyError(path);
+      }
+      return;
+    }
+    if (generation !== this.generation) {
+      await this.closeOpened(opened);
       return;
     }
     let created: media.AVPlayer | null = null;
@@ -70,8 +81,14 @@ export class VoiceNotePlayer {
     } catch (e) {
       const err = e as BusinessError;
       hilog.error(DOMAIN, TAG, 'create player failed: %{public}s', err.message);
-      this.closeOpened(opened);
-      this.notifyError(path);
+      await this.closeOpened(opened);
+      if (generation === this.generation) {
+        this.notifyError(path);
+      }
+      return;
+    }
+    if (generation !== this.generation) {
+      await this.releaseResources(created, opened);
       return;
     }
     const player: media.AVPlayer = created;
@@ -89,6 +106,9 @@ export class VoiceNotePlayer {
       this.onPlayerState(player, path, state);
     });
     player.on('error', (error: BusinessError): void => {
+      if (this.player !== player) {
+        return;
+      }
       hilog.error(DOMAIN, TAG, 'player error %{public}d: %{public}s',
         error.code, error.message);
       void this.release();
@@ -143,22 +163,35 @@ export class VoiceNotePlayer {
   }
 
   /** Release the player and the held fd; safe to re-call. */
-  async release(): Promise<void> {
+  release(): Promise<void> {
+    this.generation++;
+    return this.releaseActive();
+  }
+
+  private releaseActive(): Promise<void> {
     const player: media.AVPlayer | null = this.player;
     const opened: fileIo.File | null = this.openedFile;
     this.player = null;
     this.openedFile = null;
     this.currentPath = '';
     this.releasing = false;
-    if (player !== null) {
-      try {
+    return this.releaseResources(player, opened);
+  }
+
+  private async releaseResources(player: media.AVPlayer | null,
+    opened: fileIo.File | null): Promise<void> {
+    try {
+      if (player !== null) {
         await player.release();
-      } catch (e) {
-        const err = e as BusinessError;
-        hilog.warn(DOMAIN, TAG, 'release player: %{public}s', err.message);
+      }
+    } catch (e) {
+      const err = e as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'release player: %{public}s', err.message);
+    } finally {
+      if (opened !== null) {
+        await this.closeOpened(opened);
       }
     }
-    this.closeOpened(opened);
   }
 
   private onPlayerState(player: media.AVPlayer, path: string,
@@ -205,12 +238,9 @@ export class VoiceNotePlayer {
     }
   }
 
-  private closeOpened(opened: fileIo.File | null): void {
-    if (opened === null) {
-      return;
-    }
+  private async closeOpened(opened: fileIo.File): Promise<void> {
     try {
-      fileIo.closeSync(opened);
+      await fileIo.close(opened);
     } catch (e) {
       const err = e as BusinessError;
       hilog.warn(DOMAIN, TAG, 'close fd: %{public}s', err.message);
